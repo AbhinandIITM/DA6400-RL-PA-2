@@ -11,32 +11,41 @@ from tqdm import tqdm
 import pandas as pd
 import time
 import os
-
+torch.set_num_threads(1)
+torch.set_num_interop_threads(1)
 # =====================
 # Hyperparameters
 # =====================
 start = time.time()
+
 GAMMA = 0.99
-LR = 5e-4 
+LR = 5e-4
 BUFFER_SIZE = 100000
-BATCH_SIZE = 256
+
+BATCH_SIZE = 64
 TARGET_UPDATE_FREQ = 1000
 TRAIN_FREQ = 2
 
 EPS_START = 1.0
 EPS_END = 0.05
-EPS_DECAY_STEPS = 100000 
+EPS_DECAY_STEPS = 100000
 
-HIDDEN_SIZES = [64, 64]  
+HIDDEN_SIZES = [64, 64]
 
 NUM_EPISODES = 600
-MAX_STEPS = 2000 
+MAX_STEPS = 2000
 NUM_SEEDS = 15
 
-RHO_VALUES = [1, 2, 4, 8]
+# Sensitivity values
+BATCH_SIZE_LIST = [16,32,64,128,256]
+TARGET_UPDATE_LIST = [125,250,500,1000,2000]
+
+RHO_VALUES = [1,4]
 
 DEVICE = torch.device("cpu")
 
+os.makedirs("results", exist_ok=True)
+torch.set_num_threads(1)
 # =====================
 # Replay Buffer
 # =====================
@@ -88,10 +97,10 @@ class QNetwork(nn.Module):
         return self.net(x)
 
 # =====================
-# Train One Seed + RHO
+# Train Function
 # =====================
 def train_dqn(args):
-    seed, rho = args
+    seed, rho, batch_size, target_update_freq = args
 
     random.seed(seed)
     np.random.seed(seed)
@@ -112,9 +121,7 @@ def train_dqn(args):
     total_steps = 0
     episode_returns = []
 
-    pbar = tqdm(range(NUM_EPISODES), desc=f"Seed {seed}, ρ={rho}", leave=False)
-
-    for ep in pbar:
+    for ep in range(NUM_EPISODES):
         state, _ = env.reset(seed=seed + ep)
         ep_reward = 0
 
@@ -143,12 +150,10 @@ def train_dqn(args):
             ep_reward += reward
             total_steps += 1
 
-            # =====================
-            # Replay Factor Update
-            # =====================
-            if len(buffer) > BATCH_SIZE and total_steps % TRAIN_FREQ == 0:
+            # Training
+            if len(buffer) > batch_size and total_steps % TRAIN_FREQ == 0:
                 for _ in range(rho):
-                    s, a, r, s_next, d = buffer.sample(BATCH_SIZE)
+                    s, a, r, s_next, d = buffer.sample(batch_size)
 
                     q_vals = q_net(s).gather(1, a.unsqueeze(1)).squeeze()
 
@@ -162,80 +167,128 @@ def train_dqn(args):
                     loss.backward()
                     optimizer.step()
 
-            if total_steps % TARGET_UPDATE_FREQ == 0:
+            # Target update
+            if total_steps % target_update_freq == 0:
                 target_net.load_state_dict(q_net.state_dict())
 
             if terminated or truncated:
                 break
 
-        if ep % 50 == 0:
-            pbar.set_postfix({
-                "Return": f"{ep_reward:.1f}",
-                "Eps": f"{epsilon:.3f}"
-            })
-
         episode_returns.append(ep_reward)
 
     env.close()
-    return (rho, episode_returns)
+    return episode_returns
 
 # =====================
-# Main
+# Utility
 # =====================
-if __name__ == "__main__":
+def run_config(config_name, jobs):
+    print(f"\n===== RUNNING: {config_name} =====")
+
     num_workers = min(6, NUM_SEEDS)
-    print(f"Using {num_workers} processes...")
-
-    jobs = [(seed, rho) for rho in RHO_VALUES for seed in range(NUM_SEEDS)]
 
     with Pool(num_workers) as pool:
         results = list(tqdm(pool.imap(train_dqn, jobs), total=len(jobs)))
 
-    # =====================
-    # Organize Results
-    # =====================
-    grouped = {rho: [] for rho in RHO_VALUES}
+    returns = np.array(results)
 
-    for rho, returns in results:
-        grouped[rho].append(returns)
+    final_perf = returns[:, -100:].mean(axis=1)
 
-    plt.figure(figsize=(12, 7))
+    mean = final_perf.mean()
+    std = final_perf.std()
+    ci = 1.96 * std / np.sqrt(NUM_SEEDS)
+
+    print(f"Finished {config_name} → Mean={mean:.2f}, CI={ci:.2f}")
+
+    return returns, mean, ci
+
+# =====================
+# MAIN
+# =====================
+if __name__ == "__main__":
+
+    ##############################
+    # BATCH SIZE SENSITIVITY
+    ##############################
+    batch_results = {rho: [] for rho in RHO_VALUES}
 
     for rho in RHO_VALUES:
-        data = np.array(grouped[rho])
+        for bs in BATCH_SIZE_LIST:
+            config_name = f"BATCH | rho={rho} | bs={bs}"
 
-        mean_returns = data.mean(axis=0)
-        std_returns = data.std(axis=0)
-        ci = 1.96 * std_returns / np.sqrt(NUM_SEEDS)
+            jobs = [(seed, rho, bs, TARGET_UPDATE_FREQ) for seed in range(NUM_SEEDS)]
 
-        # Save per-rho CSV
-        pd.DataFrame(data).to_csv(f"all_returns_rho_{rho}.csv", index=False)
+            returns, mean, ci = run_config(config_name, jobs)
 
-        summary_df = pd.DataFrame({
-            "episode": np.arange(NUM_EPISODES),
-            "mean": mean_returns,
-            "ci_lower": mean_returns - ci,
-            "ci_upper": mean_returns + ci,
-            "std": std_returns
-        })
-        summary_df.to_csv(f"summary_rho_{rho}.csv", index=False)
+            batch_results[rho].append((bs, mean, ci))
 
-        # Plot
-        plt.plot(mean_returns, label=f"ρ = {rho}")
-        plt.fill_between(
-            range(NUM_EPISODES),
-            mean_returns - ci,
-            mean_returns + ci,
-            alpha=0.2
-        )
+            pd.DataFrame(returns).to_csv(
+                f"results/batch_rho{rho}_bs{bs}.csv", index=False
+            )
 
-    plt.xlabel("Episodes")
-    plt.ylabel("Return")
-    plt.title("DQN with Different Replay Factors (MountainCar-v0)")
+    ##############################
+    # TARGET UPDATE SENSITIVITY
+    ##############################
+    target_results = {rho: [] for rho in RHO_VALUES}
+
+    for rho in RHO_VALUES:
+        for tu in TARGET_UPDATE_LIST:
+            config_name = f"TARGET | rho={rho} | tu={tu}"
+
+            jobs = [(seed, rho, BATCH_SIZE, tu) for seed in range(NUM_SEEDS)]
+
+            returns, mean, ci = run_config(config_name, jobs)
+
+            target_results[rho].append((tu, mean, ci))
+
+            pd.DataFrame(returns).to_csv(
+                f"results/target_rho{rho}_tu{tu}.csv", index=False
+            )
+
+    ##############################
+    # PLOT: BATCH SIZE
+    ##############################
+    plt.figure(figsize=(8,6))
+
+    for rho in RHO_VALUES:
+        x = [v[0] for v in batch_results[rho]]
+        y = [v[1] for v in batch_results[rho]]
+        ci = [v[2] for v in batch_results[rho]]
+
+        plt.errorbar(x, y, yerr=ci, marker='o', capsize=4, label=f"ρ = {rho}")
+
+    plt.xscale("log")
+    plt.xticks(x, x)
+    plt.xlabel("Batch Size")
+    plt.ylabel("Performance (last 100 eps)")
+    plt.title("Sensitivity: Batch Size")
     plt.legend()
-    plt.grid(True)
+    plt.grid()
 
-    plt.savefig("dqn_rho_comparison.png", dpi=300)
+    plt.savefig("results/sensitivity_batch.png", dpi=300)
     plt.show()
 
-    print(f"Total Time: {(time.time() - start)/60:.2f} minutes")
+    ##############################
+    # PLOT: TARGET UPDATE
+    ##############################
+    plt.figure(figsize=(8,6))
+
+    for rho in RHO_VALUES:
+        x = [v[0] for v in target_results[rho]]
+        y = [v[1] for v in target_results[rho]]
+        ci = [v[2] for v in target_results[rho]]
+
+        plt.errorbar(x, y, yerr=ci, marker='o', capsize=4, label=f"ρ = {rho}")
+
+    plt.xscale("log")
+    plt.xticks(x, x)
+    plt.xlabel("Target Update Frequency")
+    plt.ylabel("Performance (last 100 eps)")
+    plt.title("Sensitivity: Target Network")
+    plt.legend()
+    plt.grid()
+
+    plt.savefig("results/sensitivity_target.png", dpi=300)
+    plt.show()
+
+    print(f"\nTotal Time: {(time.time() - start)/60:.2f} minutes")
